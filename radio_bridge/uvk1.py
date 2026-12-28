@@ -27,7 +27,7 @@ import numpy as np
 from . import FRAME, FRAME_MS, RATE
 from .audio import TxRecorder
 from .config import Config
-from .engine import TX_ACTIVE, Engine
+from .engine import SILENCE, TX_ACTIVE, Engine
 from .uvk1_launch import enter_frequency, launch, resident_ready
 from .uvk1_proto import (ALIVE, EXIT, FREQ_UNIT_HZ, HELLO, INFO, PTT, REASONS, SET, SET_NOLOCAL,
                          SET_SPK, STATE, STREAM, WHY_TOT, Audio, Parser, RadioState, command,
@@ -515,6 +515,7 @@ class Uvk1Backend:
         self.sink = sink or (SoundCardSink(tx_spec, cfg.uvk1_tx_rate, cfg.uvk1_tx_channels)
                              if tx_spec else None)
         self.recorder = TxRecorder(data_dir) if dry_run else None
+        self.dry_run = dry_run
         self._jitter = Jitter()
         self._ptt = False
         self._task: asyncio.Task | None = None
@@ -553,7 +554,7 @@ class Uvk1Backend:
             self._ptt = want
             self.link.set_ptt(want)
         if self.sink is not None:
-            self.sink.feed(out)
+            self.sink.feed(SILENCE if self.dry_run else out)   # сухой режим: в эфир — тишина, голос — в WAV
         if self.recorder is not None:
             self.recorder.feed(out, want)
 

@@ -5,6 +5,7 @@ import logging
 import struct
 import threading
 import time
+import wave
 
 import numpy as np
 
@@ -503,3 +504,46 @@ def test_backend_refuses_to_tune_while_transmitting(tmp_path):
         finally:
             await backend.stop()
     asyncio.run(go())
+
+
+class FakeSink:
+    """Выход на звуковуху: запоминает всё, что ему выдали."""
+
+    def __init__(self):
+        self.fed = []
+
+    def feed(self, frame):
+        self.fed.append(np.array(frame, dtype=np.float32))
+
+
+def _transmit(tmp_path, dry_run):
+    """PTT с голосом 0.8 с: что ушло на звуковуху и что записано в WAV."""
+    from radio_bridge import ulaw
+    cfg = Config(audio_device="uvk1:/dev/fake,-", tx_mode="ptt", squelch="radio", vox_tone_ms=100)
+    link, _, _ = make_link(FakeSerial(armed=True))
+    sink = FakeSink()
+    engine = Engine(cfg)
+    backend = Uvk1Backend(engine, lambda: None, cfg, "/dev/fake", "-", dry_run, tmp_path, link=link, sink=sink)
+    engine.ptt_down()
+    frame = ulaw.encode(np.full(FRAME, 0.5, dtype=np.float32))
+    for _ in range(40):                     # пауза на разгорание передатчика, затем голос
+        engine.push_voice(frame)
+        backend._tick()
+    engine.ptt_up()
+    backend._tick()
+    return sink.fed, sorted(tmp_path.glob("tx-*.wav"))
+
+
+def test_dry_run_silences_the_sound_card_and_records_the_voice(tmp_path):
+    fed, wavs = _transmit(tmp_path, dry_run=True)
+    assert wavs, "передача не записана"
+    with wave.open(str(wavs[0])) as w:
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    assert np.abs(samples).max() > 10000, "в записи нет голоса"
+    assert not any(np.any(f) for f in fed), "сухой режим подал голос на выход — тот уйдёт в эфир"
+
+
+def test_live_run_sends_the_voice_to_the_sound_card(tmp_path):
+    fed, wavs = _transmit(tmp_path, dry_run=False)
+    assert not wavs
+    assert sum(1 for f in fed if np.any(f)) >= 35, "голос не доходит до выхода"
