@@ -1,4 +1,4 @@
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 # Мажорная версия протокола WebSocket: клиент сверяет её с полем `version` в `hello`.
 PROTOCOL_VERSION = 1

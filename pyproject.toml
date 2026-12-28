@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "radio-bridge"
-version = "0.1.0"
+version = "0.4.0"
 description = "Удалённый доступ к аналоговой УКВ-станции через браузер: приём и PTT; VOX или Quansheng с прошивкой F4HWN по USB"
 readme = "README.md"
 license = "MIT"
