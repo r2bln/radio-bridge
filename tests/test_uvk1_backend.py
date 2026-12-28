@@ -337,18 +337,20 @@ def test_backend_stops_tx_when_link_drops():
     asyncio.run(go())
 
 
-def test_link_reports_watchdog_recovery(caplog):
+def test_link_reports_a_run_after_watchdog_reset(caplog):
+    """Флаг «после сброса» бывает и после обычного выхода: это не повод для предупреждения."""
     fake = FakeSerial()
     fake.recovered = True
     link, got, _ = make_link(fake)
-    with caplog.at_level(logging.WARNING, logger="radio_bridge.uvk1"):
+    with caplog.at_level(logging.INFO, logger="radio_bridge.uvk1"):
         link.start()
         try:
             assert wait(lambda: link.connected)
             assert link.info.recovered and link.info.ring == 512
         finally:
             link.stop()
-    assert any("сторожевой таймер" in r.message for r in caplog.records)
+    noted = [r for r in caplog.records if "сторожевой таймер" in r.message]
+    assert noted and all(r.levelno == logging.INFO for r in noted)
 
 
 def test_link_backs_off_when_sessions_die_immediately(monkeypatch, caplog):
@@ -465,7 +467,7 @@ def test_tune_types_at_once_when_no_watchdog_was_running(monkeypatch):
 
 def test_tune_right_after_autostart_skips_the_watchdog_wait(monkeypatch):
     """Демон сам запустил приложение только что — таймер точно не пущен, шестисекундной паузы
-    перед набором нет. Флаг «после сброса» у такого запуска — от прошлого выхода, не от зависания."""
+    перед набором нет, даже если этот запуск прошёл после сброса от таймера."""
     from test_uvk1_launch import FakeRadio
     fake = FakeRadio()
     fake.running, fake.wdt_armed, fake.recovered = False, False, True
@@ -474,7 +476,7 @@ def test_tune_right_after_autostart_skips_the_watchdog_wait(monkeypatch):
     link, got, _ = make_link(fake)
     link.start()
     try:
-        assert wait(lambda: link.connected) and link.recovered is False
+        assert wait(lambda: link.connected)
         t0 = time.monotonic()
         assert link.tune_sync(433500000, timeout=10) == {"ok": True, "text": "частота 433.5 МГц"}
         assert time.monotonic() - t0 < 3.5, "пауза перед набором не пропущена"

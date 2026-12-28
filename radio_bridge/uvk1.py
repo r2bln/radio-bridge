@@ -101,9 +101,8 @@ class RadioLink:
         self._audio_seen = 0
         self.state: RadioState | None = None   # последний STATE; None без связи
         self.info = None
-        self.recovered = False                 # этот запуск прошёл после зависания (не после выхода)
+        self.recovered = False                 # этот запуск приложения прошёл после сброса от таймера
         self._app_started: float | None = None # когда демон запустил приложение; None — запущено не им
-        self._launched = False                 # приложение запущено демоном: ждём его рукопожатие
         self._tune_to: int | None = None       # частота в Гц, которую поток порта должен набрать
         self._tune_freq: int | None = None     # набрана: сверить с VFO, когда приложение ответит
         self._tune_result: dict | None = None
@@ -299,7 +298,6 @@ class RadioLink:
         if why is None:
             log.info("uvk1: Radio Bridge запущен на рации с компьютера")
             self._app_started = time.monotonic()
-            self._launched = True
             return True
         log.warning("uvk1: не удалось запустить приложение на рации: %s — запустите его в меню "
                     "приложений (F, 7)", why)
@@ -353,16 +351,12 @@ class RadioLink:
         v = self.info.version
         stack = f" (стек: не меньше {self.info.stack_free} Б свободно)" if self.info.stack_free else ""
         self._on_link(True, f"Radio Bridge {v >> 4}.{v & 15} на {self._port}{stack}")
-        # Приложение поднимает флаг по любому сбросу от таймера — в том числе за обычным
-        # выходом. Но зависание прошивка снимает сама, возвращая в приложение: запускать
-        # кнопками приходится только после выхода.
-        self.recovered = self.info.recovered and not self._launched
-        self._launched = False
+        # Флаг «после сброса» приложение поднимает по любому сбросу от таймера — и после
+        # зависания, и после обычного выхода, если таймер уже был пущен. Оно их не различает.
+        self.recovered = self.info.recovered
         if self.info.recovered:
-            if self.recovered:
-                log.warning("uvk1: рация перезагрузилась: прошлое зависание снял сторожевой таймер")
-            else:
-                log.info("uvk1: рация перезагружена после выхода из приложения (сторожевой таймер)")
+            log.info("uvk1: запуск приложения прошёл после сброса от сторожевого таймера "
+                     "(зависание или выход из приложения)")
         last_alive, audio_mark = 0.0, self._audio_seen
         while not self._stop.is_set():
             if self._tune_to is not None:          # хост меняет частоту: выйти из приложения

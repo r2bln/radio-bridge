@@ -382,7 +382,7 @@ function renderRadio() {
   else el.classList.remove("warn");
   if (r.locked) parts.push("блокировка после обрыва — отпустите PTT");
   else if (st.tx === "idle" && r.reason && r.reason !== "ok") parts.push("отказ: " + (REFUSE[r.reason] || r.reason));
-  if (r.recovered) parts.push("перезапущена после зависания (сторожевой таймер)");
+  if (r.recovered) parts.push("рация перезагружена сторожевым таймером");
   if (r.stack_free) parts.push("стек ≥ " + r.stack_free + " Б");
   el.textContent = "рация: " + parts.join(" · ");
 }
