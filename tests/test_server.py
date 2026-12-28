@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from radio_bridge import ulaw
 from radio_bridge.config import Config
-from radio_bridge.server import CLOSE_BUSY, build_app
+from radio_bridge.server import CLOSE_BUSY, HUB, build_app
 
 
 def run(coro):
@@ -131,6 +131,47 @@ def test_sstv_over_ws(tmp_path):
             st = await _recv_json(ws, "state")
             while st["tx"] != "idle":
                 st = await _recv_json(ws, "state")
+            await ws.close()
+        finally:
+            await c.close()
+    run(go())
+
+
+def test_frequency_request_and_answer(tmp_path):
+    """Смена частоты: запрос «freq» → ответ «tuned». Пока она идёт, WebSocket жив (запрос
+    не блокирует приём сообщений) и второй запрос не принимается; другая станция или ерунда
+    вместо частоты — отказ с объяснением."""
+
+    class SlowTune:
+        def __init__(self):
+            self.calls = []
+
+        async def tune(self, mhz):
+            self.calls.append(mhz)
+            await asyncio.sleep(0.5)                  # на рации это около 15 с
+            return {"ok": True, "text": f"частота {mhz:.3f} МГц"}
+
+    async def go():
+        c = await _client(tmp_path)
+        try:
+            tune = SlowTune()
+            c.app[HUB].backend = tune
+            ws = await c.ws_connect("/ws")
+            await _recv_json(ws, "hello")
+            await ws.send_str(json.dumps({"type": "freq", "mhz": "433,500"}))
+            await ws.send_str(json.dumps({"type": "freq", "mhz": 145.5}))     # пока идёт первая
+            again = await _recv_json(ws, "tuned")
+            assert again["ok"] is False and "уже меняется" in again["text"]
+            done = await _recv_json(ws, "tuned")
+            assert done == {"type": "tuned", "mhz": 433.5, "ok": True, "text": "частота 433.500 МГц"}
+            assert tune.calls == [433.5]
+            await ws.send_str(json.dumps({"type": "freq", "mhz": "abc"}))
+            bad = await _recv_json(ws, "tuned")
+            assert bad["ok"] is False and "число" in bad["text"]
+            c.app[HUB].backend = None                     # станция не на Quansheng
+            await ws.send_str(json.dumps({"type": "freq", "mhz": 433.5}))
+            no = await _recv_json(ws, "tuned")
+            assert no["ok"] is False and "только на Quansheng" in no["text"]
             await ws.close()
         finally:
             await c.close()

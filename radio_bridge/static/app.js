@@ -20,6 +20,7 @@ const st = {
   tot: 180, tx: "idle", txStart: 0, rxOpen: false, pressed: false, connected: false, manualClose: false,
   modes: {}, img: null, sstvTotal: 0,
   txMode: "vox", radio: null, hasRadio: false,   // hasRadio: станция на приложении Radio Bridge (бэкенд uvk1)
+  tuning: false, tuneText: "",                   // смена частоты VFO с компьютера идёт / чем кончилась
 };
 
 // Почему рация отказала в передаче (приложение Radio Bridge, radio_app/PROTOCOL.md)
@@ -174,6 +175,7 @@ function connect() {
         st.txMode = m.tx_mode === "ptt" ? "ptt" : "vox";
         st.hasRadio = !!m.radio;
         $("radioline").hidden = !st.hasRadio;
+        $("freqform").hidden = !st.hasRadio;
         fillModes(m.sstv_modes || []);
         render();
         break;
@@ -194,6 +196,11 @@ function connect() {
       case "tot_expired":
         msg("Сработал TOT (" + fmt(m.tot_s) + ") — передача остановлена");
         break;
+      case "tuned":
+        st.tuning = false;
+        st.tuneText = m.ok ? "частота сменена: " + m.text : "частота не сменена: " + m.text;
+        render();
+        break;
       case "error":
         msg(m.message || m.code);
         break;
@@ -205,6 +212,8 @@ function connect() {
     st.tx = "idle";
     st.pressed = false;
     st.radio = null;
+    if (st.tuning) st.tuneText = "частота не сменена: связь с сервером потеряна";
+    st.tuning = false;
     if (st.manualClose) setConn("отключено");
     else if (e.code === 4001) { setConn("станция занята", "err"); msg("Подключён другой клиент"); }
     else setConn("связь потеряна", "err");
@@ -327,6 +336,36 @@ function render() {
   $("sstvstop").hidden = !sending;
   $("sstvprog").hidden = !sending;
   renderRadio();
+  renderFreq();
+}
+
+// Частота VFO с компьютера (только uvk1): приложение на рации выходит, рация перезагружается,
+// частота набирается кнопками на главном экране — около 15 с
+function renderFreq() {
+  if (!st.hasRadio) return;
+  const b = $("freqset");
+  b.disabled = !st.connected || st.tuning || st.tx !== "idle";
+  b.textContent = st.tuning ? "Меняю…" : "Переключить";
+  $("freqin").disabled = !st.connected || st.tuning;
+  const el = $("freqline");
+  el.hidden = !(st.tuning || st.tuneText);
+  el.textContent = st.tuning ? "меняю частоту: рация перезагрузится, секунд двадцать" : st.tuneText;
+}
+
+function setFrequency() {
+  if (st.tuning || !st.connected || st.tx !== "idle") return;
+  const text = $("freqin").value.trim().replace(",", ".");
+  const v = Number(text);
+  if (!(v >= 0.1 && v <= 1000)) {
+    st.tuneText = "частота — число в мегагерцах, например 433.500";
+    render();
+    return;
+  }
+  st.tuning = true;
+  st.tuneText = "";
+  store.set("freq", text);
+  st.ws.send(JSON.stringify({ type: "freq", mhz: v }));
+  render();
 }
 
 // Строка статуса рации: связь, частота, уровень, арминг — только для бэкенда uvk1
@@ -405,6 +444,9 @@ $("file").onchange = (e) => { loadImage(e.target.files[0]); e.target.value = "";
 $("preview").onclick = () => $("file").click();
 $("sstvsend").onclick = sendSstv;
 $("sstvstop").onclick = () => st.ws && st.ws.send(JSON.stringify({ type: "sstv_stop" }));
+$("freqset").onclick = setFrequency;
+$("freqin").value = store.get("freq", "");
+$("freqin").addEventListener("keydown", (e) => { if (e.key === "Enter") setFrequency(); });
 document.addEventListener("paste", (e) => {
   for (const item of e.clipboardData.items) if (item.type.startsWith("image/")) loadImage(item.getAsFile());
 });

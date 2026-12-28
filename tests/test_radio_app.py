@@ -102,7 +102,7 @@ def test_hello_and_audio_stream(sim):
     infos = [(t, f) for t, f in fr if isinstance(f, P.Cmd) and f.type == P.INFO]
     assert len(infos) == 1 and 100 <= infos[0][0] <= 130
     info = P.parse_info(infos[0][1].payload)
-    assert (info.version, info.rate, info.n, info.tot_s) == (0x12, 8, 32, 180)
+    assert (info.version, info.rate, info.n, info.tot_s) == (0x13, 8, 32, 180)
     assert (info.ring, info.recovered, info.stack_free) == (512, False, 2368)   # водяной знак стека 2400 >> 6 = 37 порций
     assert not info.armed and not info.tone_required
 
@@ -257,6 +257,16 @@ def test_exit_stops_tx_and_restores_radio(sim):
     assert [int(e[2]) for e in events[i + 4:i + 7]] == [0, 0, 0]   # сэмплер и динамик выключены, AF приглушён
     assert names[-3:] == ["FB_GUARD", "GLYPHS", "SIM_END"] and events[-3][2] == "0"
     assert names.count("TX_ON") == 1 and names.count("TX_OFF") == 1
+
+
+def test_exit_command_from_host_quits_and_stops_tx(sim):
+    """EXIT по USB (хост меняет частоту) — то же, что кнопка: передача гаснет, приложение выходит."""
+    writes, events = run(sim, armed_with_host(cmd(3400, ON), cmd(3800, P.command(P.EXIT))), end_ms=4200)
+    names = [e[1] for e in events]
+    i = names.index("TX_OFF")
+    assert names[i:i + 4] == ["TX_OFF", "TX_END", "AF", "APP_RETURN"]
+    assert event_times(events, "APP_RETURN")[0] < 3900      # не ждёт ничего после команды
+    assert names[-3:] == ["FB_GUARD", "GLYPHS", "SIM_END"] and events[-3][2] == "0"
 
 
 def test_garbage_between_frames_and_bad_sum(sim):

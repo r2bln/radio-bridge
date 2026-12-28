@@ -28,6 +28,10 @@ class FakeSerial:
         self.silent = False          # рация перестала отвечать (кабель выдернули)
         self.armed, self.tx_on, self.locked, self.stream, self.squelch = armed, False, False, True, False
         self.commands = []           # (t, type, payload) — что прислал хост
+        self.freq_hz = 145_500_000   # частота VFO, Гц
+        self.on_bus = True           # рация на шине USB: после EXIT она перезагружается
+        self.wdt_armed = True        # сторожевой таймер пущен: тогда за EXIT следует перезагрузка
+        self.knows_exit = True       # сборка 1.3+ выходит по команде EXIT
         self.opens = 0
         self.closed = False
         self._from_host = bytearray()
@@ -47,6 +51,7 @@ class FakeSerial:
     def write(self, data):
         with self._lock:
             self._from_host += data
+        self._serve()                  # рация разбирает запись сразу, а не при следующем чтении
 
     def reset_input_buffer(self):
         with self._lock:
@@ -79,11 +84,19 @@ class FakeSerial:
     def _state(self):
         f = P.S_HOST
         f |= (self.tx_on << 1) | (self.armed << 2) | (self.squelch << 3) | (self.locked << 7)
-        self._send(P.command(P.STATE, struct.pack("<BBBBHIIBB", f, 0, 0, 65, 0, 14550000, 14550000, 0, 0)))
+        self._send(P.command(P.STATE, struct.pack("<BBBBHIIBB", f, 0, 0, 65, 0,
+                                                   self.freq_hz // 10, self.freq_hz // 10, 0, 0)))
         self._state_t = time.monotonic()
 
     def _die(self):
         self.silent = True                      # рация застряла: больше ни байта
+
+    def _exit(self):
+        """EXIT: приложение выходит; если сторожевой таймер пущен — рация перезагружается."""
+        self.running = False
+        if self.wdt_armed:
+            self.on_bus = False
+            threading.Timer(0.3, setattr, args=(self, "on_bus", True)).start()
 
     def _serve(self):
         """Разобрать команды хоста, ответить и выдать звук за прошедшее время."""
@@ -98,7 +111,7 @@ class FakeSerial:
                 self._handled += 1
                 f = P.Cmd(ftype, payload)
                 if f.type == P.HELLO:
-                    self._send(P.command(P.INFO, struct.pack("<BBBBHHB", 0x12, 8, N, 0, 180, 512,
+                    self._send(P.command(P.INFO, struct.pack("<BBBBHHB", 0x13, 8, N, 0, 180, 512,
                                                               (1 if self.recovered else 0) | (37 << 1))))
                     self._state()
                     if self.die_after is not None:
@@ -111,6 +124,8 @@ class FakeSerial:
                     self._state()
                 elif f.type == P.STREAM:
                     self.stream, self._restart = bool(f.payload[0]), True
+                elif f.type == P.EXIT and self.knows_exit:
+                    self._exit()
             now = time.monotonic()
             self._acc += (now - self._t) * 8000
             self._t = now
@@ -162,9 +177,9 @@ def test_link_handshake_keepalive_audio_and_ptt():
         assert wait(lambda: link.connected), "рукопожатие не прошло"
         assert wait(lambda: count(fake, P.SET) == 1)
         assert [t for _, t, _ in fake.commands][-3:] == [P.SET, P.STREAM, P.PTT]   # настройки, поток, снять блокировку
-        assert got["links"][0][0] is True and "Radio Bridge 1.2" in got["links"][0][1]
+        assert got["links"][0][0] is True and "Radio Bridge 1.3" in got["links"][0][1]
         assert "2368 Б" in got["links"][0][1]        # водяной знак стека рации — в журнале
-        assert link.info.version == 0x12 and link.state.host and link.info.stack_free == 2368
+        assert link.info.version == 0x13 and link.state.host and link.info.stack_free == 2368
 
         n = count(fake, P.ALIVE)
         assert wait(lambda: count(fake, P.ALIVE) >= n + 2, 2.0), "keepalive не идёт"
@@ -361,3 +376,130 @@ def test_link_backs_off_when_sessions_die_immediately(monkeypatch, caplog):
     assert len(opens) >= 4 and gaps == sorted(gaps), gaps     # каждая пауза не короче прежней
     assert gaps[-1] > gaps[0] + 0.2 and gaps[-1] > 0.5, gaps   # и заметно длиннее первой
     assert any("обрывает связь" in r.message for r in caplog.records)
+
+
+# ---- смена частоты с компьютера --------------------------------------------
+
+def tune_setup(monkeypatch, fake):
+    """Быстрые тайминги и «шина USB» фейковой рации для проверки смены частоты."""
+    import os
+    from radio_bridge import uvk1_launch
+    monkeypatch.setattr(uvk1, "HELLO_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(uvk1, "HELLO_S", 0.1)
+    monkeypatch.setattr(uvk1, "REOPEN_S", 0.1)
+    monkeypatch.setattr(uvk1, "TUNE_BOOT_S", 0.05)
+    monkeypatch.setattr(uvk1, "TUNE_WDT_S", 0.3)
+    for name in ("T_OPEN", "T_F", "T_MENU", "T_SELECT", "T_EXIT", "T_RUN", "T_KEY", "T_SETTLE"):
+        monkeypatch.setattr(uvk1_launch, name, 0.05)
+    real_exists = os.path.exists
+    monkeypatch.setattr(uvk1.os.path, "exists",
+                        lambda p: fake.on_bus if p == "/dev/fake" else real_exists(p))
+
+
+def test_tune_exits_reboots_types_frequency_and_relaunches(monkeypatch):
+    from test_uvk1_launch import FakeRadio
+    fake = FakeRadio()                                  # приложение запущено, VFO на 145.5 МГц
+    tune_setup(monkeypatch, fake)
+    link, got, _ = make_link(fake)
+    link.start()
+    try:
+        assert wait(lambda: link.connected)
+        assert link.tune_sync(433075000, timeout=10) == {"ok": True, "text": "частота 433.075 МГц"}
+        assert count(fake, P.EXIT) == 1                 # приложение просили выйти
+        assert fake.keys[:7] == [0x0D, 4, 3, 3, 0, 7, 5]   # короткий EXIT и цифры частоты
+        assert wait(lambda: link.connected) and link.state.rx_freq == 43307500   # VFO сверён по STATE
+    finally:
+        link.stop()
+
+
+def test_tune_works_while_app_is_not_running(monkeypatch):
+    from test_uvk1_launch import FakeRadio
+    fake = FakeRadio()
+    fake.running = False                                # резидент на главном экране
+    tune_setup(monkeypatch, fake)
+    link, got, _ = make_link(fake)
+    link.start()
+    try:
+        assert link.tune_sync(433500000, timeout=10) == {"ok": True, "text": "частота 433.5 МГц"}
+        assert count(fake, P.EXIT) == 0                 # выходить было не из чего
+        assert wait(lambda: link.connected) and link.state.rx_freq == 43350000
+    finally:
+        link.stop()
+
+
+def test_tune_reports_an_app_that_cannot_exit(monkeypatch):
+    from test_uvk1_launch import FakeRadio
+    fake = FakeRadio()
+    fake.knows_exit = False                             # сборка старше 1.3 команду EXIT не знает
+    monkeypatch.setattr(uvk1, "TUNE_GONE_S", 0.5)
+    tune_setup(monkeypatch, fake)
+    link, got, _ = make_link(fake)
+    link.start()
+    try:
+        assert wait(lambda: link.connected)
+        res = link.tune_sync(433075000, timeout=10)
+        assert res["ok"] is False and "старше 1.3" in res["text"]
+        assert fake.typed == [] and wait(lambda: link.connected), "сеанс не восстановился"
+    finally:
+        link.stop()
+
+
+def test_tune_types_at_once_when_no_watchdog_was_running(monkeypatch):
+    """Таймер пускается не сразу (через 5 с, после сброса — через 2 мин): тогда за EXIT
+    рация не перезагружается, и ждать пропажи порта нельзя — её не будет."""
+    from test_uvk1_launch import FakeRadio
+    fake = FakeRadio()
+    fake.wdt_armed = False
+    tune_setup(monkeypatch, fake)
+    link, got, _ = make_link(fake)
+    link.start()
+    try:
+        assert wait(lambda: link.connected)
+        assert link.tune_sync(433500000, timeout=10) == {"ok": True, "text": "частота 433.5 МГц"}
+        assert fake.keys[:7] == [0x0D, 4, 3, 3, 5, 0, 0]   # короткий EXIT и цифры частоты
+        assert wait(lambda: link.connected) and link.state.rx_freq == 43350000
+    finally:
+        link.stop()
+
+
+def test_tune_right_after_autostart_skips_the_watchdog_wait(monkeypatch):
+    """Демон сам запустил приложение только что — таймер точно не пущен, шестисекундной паузы
+    перед набором нет. Флаг «после сброса» у такого запуска — от прошлого выхода, не от зависания."""
+    from test_uvk1_launch import FakeRadio
+    fake = FakeRadio()
+    fake.running, fake.wdt_armed, fake.recovered = False, False, True
+    tune_setup(monkeypatch, fake)
+    monkeypatch.setattr(uvk1, "TUNE_WDT_S", 5.0)
+    link, got, _ = make_link(fake)
+    link.start()
+    try:
+        assert wait(lambda: link.connected) and link.recovered is False
+        t0 = time.monotonic()
+        assert link.tune_sync(433500000, timeout=10) == {"ok": True, "text": "частота 433.5 МГц"}
+        assert time.monotonic() - t0 < 3.5, "пауза перед набором не пропущена"
+        assert wait(lambda: link.connected) and link.state.rx_freq == 43350000
+    finally:
+        link.stop()
+
+
+def test_backend_refuses_to_tune_while_transmitting(tmp_path):
+    fake = FakeSerial(armed=True)
+    cfg = Config(audio_device="uvk1:/dev/fake,-", tx_mode="ptt", squelch="radio", vox_tone_ms=100)
+    asked = []
+    link, got, _ = make_link(fake)
+    link.tune_sync = lambda hz, timeout=0: asked.append(hz) or {"ok": True, "text": "ok"}
+    engine = Engine(cfg)
+    backend = Uvk1Backend(engine, lambda: None, cfg, "/dev/fake", None, False, tmp_path,
+                          link=link, sink=None)
+
+    async def go():
+        await backend.start()
+        try:
+            assert await asyncio.to_thread(wait, lambda: link.connected)
+            assert await backend.tune(433.5) == {"ok": True, "text": "ok"}
+            engine.ptt_down()
+            assert await backend.tune(145.5) == {"ok": False, "text": "нельзя менять частоту во время передачи"}
+            assert asked == [433500000]
+        finally:
+            await backend.stop()
+    asyncio.run(go())

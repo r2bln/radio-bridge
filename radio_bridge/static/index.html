@@ -59,7 +59,7 @@
   .drop canvas { cursor: pointer; width: 100%; height: auto; border-radius: 6px; background: var(--meter-bg); display: block; }
   #drophint { color: var(--muted); font-size: 13px; margin-top: 6px; }
   .link { color: var(--rx); text-decoration: underline; cursor: pointer; }
-  input#caption { padding: 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; }
+  input#caption, input#freqin { padding: 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; }
   button.danger { color: var(--tx); border-color: var(--tx); }
 </style>
 </head>
@@ -86,6 +86,13 @@
     <div id="msg"></div>
     <div id="micwarn" class="warn"></div>
     <div id="radioline" class="hint" hidden></div>
+    <div id="freqform" class="row" hidden>
+      <span class="label">Частота</span>
+      <input id="freqin" inputmode="decimal" autocomplete="off" placeholder="433.500" aria-label="Частота, МГц" style="flex:1;min-width:0">
+      <span class="hint">МГц</span>
+      <button id="freqset" type="button" style="flex:0 0 auto">Переключить</button>
+    </div>
+    <div id="freqline" class="hint warn" hidden></div>
   </div>
 
   <div class="card" id="sstvcard" style="display:flex;flex-direction:column;gap:10px">

@@ -4,8 +4,10 @@
 (прошивка F4HWN): экран рации уходит в компьютер кадрами, кнопки нажимаются
 командами. Меню приложений открывается клавишами F и 7, приложение выбирается
 цифрой (его номер в списке) и запускается MENU. Перед MENU экран сверяется с
-именем приложения: запустить чужое легко, а выйти из него удалённо нельзя.
-Когда Radio Bridge уже работает, резидент молчит — запуск ничего не делает.
+именем приложения: запустить чужое легко. Тем же способом с главного экрана
+набирается частота VFO (enter_frequency) — приложение умеет только читать её.
+Когда Radio Bridge уже работает, резидент молчит: кнопки доходят только до
+приложения, а не до прошивки. Выйти из приложения просит команда EXIT (uvk1.py).
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ MATCH = 0.93                         # доля совпавших точек и
 # сколько смотреть экран после каждого шага: меню рисуется не мгновенно,
 # а первый запрос после открытия порта иногда теряется
 T_OPEN, T_F, T_MENU, T_SELECT, T_EXIT, T_RUN = 1.2, 0.6, 2.0, 1.0, 0.5, 0.3
+T_KEY, T_SETTLE = 0.25, 1.5          # ввод частоты: между цифрами и до закрытия строки ввода
 
 
 def name_pattern(name: str = "Radio Bridge") -> np.ndarray:
@@ -129,11 +132,15 @@ class Viewer:
         del buf[:pos]
 
 
+def _open(port: str):
+    import serial
+    return serial.Serial(port, 115200, timeout=0.02, write_timeout=1.0)
+
+
 def launch(port: str, opener=None, name: str = "Radio Bridge") -> str | None:
     """Открыть меню приложений и запустить `name`. None — запущено; иначе причина
     отказа (для журнала). Порт после вызова закрыт: рукопожатие — дело ссылки."""
-    import serial
-    ser = (opener or (lambda p: serial.Serial(p, 115200, timeout=0.02, write_timeout=1.0)))(port)
+    ser = (opener or _open)(port)
     try:
         v = Viewer(ser)
         v.pump(T_OPEN)
@@ -162,3 +169,47 @@ def launch(port: str, opener=None, name: str = "Radio Bridge") -> str | None:
         return None
     finally:
         ser.close()
+
+
+def resident_ready(port: str, opener=None) -> bool:
+    """Резидентный протокол прошивки показывает экран: приложение не запущено или уже
+    вышло. False — экрана нет (приложение работает, рация ещё загружается). Порт,
+    который нельзя открыть, — исключение открытия."""
+    ser = (opener or _open)(port)
+    try:
+        v = Viewer(ser)
+        v.pump(T_OPEN)
+        return bool(v.frames)
+    finally:
+        ser.close()
+
+
+def enter_frequency(port: str, freq_hz: int, opener=None) -> str | None:
+    """Набрать частоту VFO на главном экране кнопками K5Viewer: None — набрана, иначе
+    причина отказа. Работает, только пока приложение Radio Bridge не запущено.
+
+    Прошивка вводит частоту знаками слева направо в килогерцах (MAIN_Key_DIGITS:
+    шесть знаков до 1 ГГц, недостающие заменяются нулями): «433075» → 433.075 МГц,
+    и каждый знак сразу применяется к VFO. Строка ввода закрывается сама по тайм-ауту;
+    MENU нажимать нельзя: опоздаешь на полсекунды — откроется меню. Рация округляет
+    частоту до шага VFO — сверяет вызывающий.
+    """
+    digits = str(freq_hz // 1000)
+    if freq_hz % 1000 or len(digits) > 6:
+        return (f"частота {freq_hz / 1e6:.6f} МГц не набирается кнопками "
+                "(шаг 1 кГц, до 999.999 МГц)")
+    ser = (opener or _open)(port)
+    try:
+        v = Viewer(ser)
+        v.pump(T_OPEN)
+        if not v.frames:
+            return "резидент не показывает экран (приложение ещё работает или прошивка другая)"
+        v.key(K_EXIT)              # короткий EXIT на главном экране ничего не делает,
+        v.pump(T_EXIT)             # а из открытого меню или недобранной строки ввода возвращает на него
+        for d in digits:
+            v.key(int(d))
+            v.pump(T_KEY)
+        v.pump(T_SETTLE)           # строка ввода закроется сама
+    finally:
+        ser.close()
+    return None

@@ -15,6 +15,7 @@ UVK1_TX_DEVICE. Частота движка 8 кГц ресемплится в �
 """
 import asyncio
 import logging
+import os
 import queue
 import struct
 import threading
@@ -27,10 +28,10 @@ from . import FRAME, FRAME_MS, RATE
 from .audio import TxRecorder
 from .config import Config
 from .engine import TX_ACTIVE, Engine
-from .uvk1_launch import launch
-from .uvk1_proto import (ALIVE, HELLO, INFO, PTT, REASONS, SET, SET_NOLOCAL, SET_SPK, STATE,
-                         STREAM, WHY_TOT, Audio, Parser, RadioState, command, parse_info,
-                         parse_state)
+from .uvk1_launch import enter_frequency, launch, resident_ready
+from .uvk1_proto import (ALIVE, EXIT, FREQ_UNIT_HZ, HELLO, INFO, PTT, REASONS, SET, SET_NOLOCAL,
+                         SET_SPK, STATE, STREAM, WHY_TOT, Audio, Parser, RadioState, command,
+                         parse_info, parse_state)
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,18 @@ LAUNCH_EVERY_S = 60.0    # не чаще: запуск приложения кн
 JITTER_MAX_FRAMES = 5    # буфер дрожания больше — отсчёты выбрасываются
 TX_TARGET_MS = 80        # запас в буфере выхода на звуковуху
 TX_DRIFT_GAIN = 0.02     # подстройка под часы звуковухи: постоянная времени ~1 с
+TUNE_GONE_S = 6.0        # смена частоты: сколько после EXIT ждать резидента (дольше — приложение не вышло)
+TUNE_BACK_S = 15.0       # … и сколько — возврата рации на шину после перезагрузки
+TUNE_BOOT_S = 1.5        # резидент поднимается не сразу после включения
+TUNE_WDT_S = 6.0         # столько после появления резидента рация ещё может уйти в перезагрузку (таймер: 1.6–5 с)
+# когда приложение пускает сторожевой таймер (radiobridge_app.c): через 5 с после старта,
+# через 2 мин — если этот запуск прошёл после сброса от таймера; запас — на неточность старта
+WDT_ARM_S, WDT_REARM_S, WDT_MARGIN_S = 5.0, 120.0, 2.0
+TUNE_S = 60.0            # весь процесс смены частоты: столько ждать результат
+
+
+def mhz(freq_hz: int) -> str:
+    return f"{freq_hz / 1e6:.6f}".rstrip("0").rstrip(".")
 
 
 class LinkError(Exception):
@@ -54,6 +67,10 @@ class LinkError(Exception):
 
 class NoApp(LinkError):
     """Рация отвечает, но приложение Radio Bridge на ней не запущено."""
+
+
+class _Retune(Exception):
+    """Приложение попросили выйти: поток порта выходит из сеанса, чтобы набрать частоту."""
 
 
 def _open_serial(port: str):
@@ -84,6 +101,13 @@ class RadioLink:
         self._audio_seen = 0
         self.state: RadioState | None = None   # последний STATE; None без связи
         self.info = None
+        self.recovered = False                 # этот запуск прошёл после зависания (не после выхода)
+        self._app_started: float | None = None # когда демон запустил приложение; None — запущено не им
+        self._launched = False                 # приложение запущено демоном: ждём его рукопожатие
+        self._tune_to: int | None = None       # частота в Гц, которую поток порта должен набрать
+        self._tune_freq: int | None = None     # набрана: сверить с VFO, когда приложение ответит
+        self._tune_result: dict | None = None
+        self._tune_done = threading.Event()
 
     @property
     def connected(self) -> bool:
@@ -96,9 +120,28 @@ class RadioLink:
     def stop(self) -> None:
         self._stop.set()
         self._req.put(None)
+        self._tune_to = self._tune_freq = None
+        self._finish_tune(False, "демон остановлен")
         if self._thread is not None:
             self._thread.join(3)
             self._thread = None
+
+    def tune_sync(self, freq_hz: int, timeout: float = TUNE_S) -> dict:
+        """Сменить частоту VFO (PROTOCOL.md §5): приложение выходит по команде EXIT, рация
+        перезагружается (если сторожевой таймер успел пуститься — иначе просто возвращается
+        на главный экран), частота набирается кнопками, приложение запускается снова —
+        10–20 с. Ждёт результат: {"ok", "text"}."""
+        if self._thread is None or not self._thread.is_alive():
+            return {"ok": False, "text": "канал к рации не открыт"}
+        self._tune_done.clear()
+        self._tune_result = None
+        self._tune_to = freq_hz
+        self._tune_done.wait(timeout)
+        result, self._tune_result = self._tune_result, None
+        if result is None:
+            self._tune_to = self._tune_freq = None
+            return {"ok": False, "text": f"не дождались результата за {timeout:.0f} с — рация не на связи?"}
+        return result
 
     def set_ptt(self, on: bool) -> None:
         if on == self._ptt:
@@ -115,17 +158,28 @@ class RadioLink:
             started = time.monotonic()
             try:
                 self._session_loop()
+            except _Retune:
+                pass                                # приложение попросили выйти — дальше _retune
             except NoApp as e:
-                if not self._stop.is_set() and self._autostart():
+                if not self._stop.is_set() and self._tune_to is None and self._autostart():
                     continue               # приложение запущено с компьютера — сразу handshake
+                if self._tune_freq is not None:     # частоту набрали, а приложение кнопками не запустилось
+                    self._finish_tune(False, "частота набрана, но приложение не запустилось с компьютера — "
+                                             "запустите его на рации (F, 7)")
                 if not self._stop.is_set():
                     log.warning("uvk1: %s", e)
             except Exception as e:  # SerialException, OSError, LinkError
                 if not self._stop.is_set():
                     log.warning("uvk1: %s", e)
+            linked = self._linked
             self._drop()
             if self._stop.is_set():
                 return
+            if self._tune_to is not None:
+                self._retune(linked)                # приложение работало — оно вышло по команде
+                continue                            # дальше рукопожатие и запуск как обычно
+            if self._tune_freq is not None:
+                self._finish_tune(False, "приложение запустилось и сразу пропало — частота не сверена")
             # Рация, которая застревает вскоре после подключения, перезагружается
             # своим сторожевым таймером и снова нас встречает: без паузы так
             # можно крутить её бесконечно.
@@ -135,6 +189,101 @@ class RadioLink:
                 log.error("uvk1: рация обрывает связь через несколько секунд после подключения "
                           "(подряд %d) — следующая попытка через %.0f с", self._short, wait)
             self._stop.wait(wait)
+
+    # ---- смена частоты ------------------------------------------------------
+    def _retune(self, exited: bool) -> None:
+        """Поток порта: набрать частоту кнопками на главном экране. `exited` — приложение
+        работало и вышло по EXIT. Результат отдает tune_sync(): сразу, если частоту набрать
+        не удалось, иначе после запуска приложения — сверкой с STATE."""
+        freq, self._tune_to = self._tune_to, None
+        why = self._after_exit() if exited else None
+        if why is None:
+            why = self._enter(freq)
+        if why is not None:
+            log.warning("uvk1: частота не сменена: %s", why)
+            self._finish_tune(False, why)
+            return
+        self._last_launch = -LAUNCH_EVERY_S             # запуск кнопками — сразу, не раз в минуту
+        if not self._cfg.uvk1_autostart:
+            self._finish_tune(True, f"частота набрана: {mhz(freq)} МГц; приложение не запущено — "
+                                     "автозапуск отключён (UVK1_AUTOSTART=0)")
+            return
+        log.info("uvk1: частота набрана: %s МГц — запускаю приложение", mhz(freq))
+        self._tune_freq = freq
+
+    def _after_exit(self) -> str | None:
+        """После EXIT дождаться резидента и убедиться, что перезагрузка позади: сторожевой
+        таймер сбрасывает рацию не сразу, а через 1.6–5 с после выхода, и только если успел
+        пуститься — иначе рация просто возвращается на главный экран. None — можно набирать
+        частоту; иначе — почему нельзя."""
+        gone, end = False, time.monotonic() + TUNE_GONE_S
+        while not self._stop.is_set():
+            if not os.path.exists(self._port):         # таймер сбросил рацию
+                gone, end = True, time.monotonic() + TUNE_BACK_S
+            elif time.monotonic() >= end:
+                return ("рация не вернулась после перезагрузки — проверьте кабель" if gone else
+                        "приложение не вышло по команде — на рации сборка старше 1.3; нажмите EXIT на рации")
+            try:
+                ready = resident_ready(self._port, self._opener)
+            except Exception:                          # порт как раз пропал
+                ready = False
+            if ready:
+                if not gone and not self._wdt_unarmed() and self._goes_away(TUNE_WDT_S):
+                    continue                           # перезагрузка: следующий оборот увидит пропажу
+                if self._stop.is_set():
+                    break
+                if gone:
+                    self._stop.wait(TUNE_BOOT_S)       # резидент поднимается не сразу
+                return None
+            if self._stop.wait(0.2):
+                break
+        return "демон останавливается"
+
+    def _goes_away(self, seconds: float) -> bool:
+        """True — порт за `seconds` пропал (рация ушла в перезагрузку)."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not os.path.exists(self._port):
+                return True
+            if self._stop.wait(0.05):
+                break
+        return False
+
+    def _wdt_unarmed(self) -> bool:
+        """Известно наверняка, что таймер приложения не пущен: его запустил демон, и с тех пор
+        прошло меньше, чем таймер ждёт перед пуском. Тогда за EXIT перезагрузки не будет.
+        Для приложения, запущенного руками, время его старта неизвестно — считаем, что пущен."""
+        if self._app_started is None or self.info is None:
+            return False
+        delay = WDT_REARM_S if self.info.recovered else WDT_ARM_S
+        return time.monotonic() - self._app_started < delay - WDT_MARGIN_S
+
+    def _enter(self, freq: int) -> str | None:
+        why = "резидент не показывает экран"
+        for _ in range(3):                 # резидент поднимается не сразу, а рация может уйти в перезагрузку
+            try:
+                why = enter_frequency(self._port, freq, self._opener)
+                again = why is not None and "не показывает экран" in why
+            except Exception as e:         # порт пропал посреди набора
+                why, again = str(e), True
+            if not again or self._stop.wait(1.0):
+                break
+        return why
+
+    def _report_tune(self) -> None:
+        """Приложение ответило после набора: сверить VFO с запрошенным."""
+        freq, self._tune_freq = self._tune_freq, None
+        got = self.state.rx_freq * FREQ_UNIT_HZ
+        if got == freq:
+            self._finish_tune(True, f"частота {mhz(freq)} МГц")
+        else:
+            self._finish_tune(False, f"набрано {mhz(freq)} МГц, на VFO {mhz(got)} МГц — рация "
+                                      "округлила до шага сетки или стоит в режиме каналов")
+
+    def _finish_tune(self, ok: bool, text: str) -> None:
+        self._tune_freq = None
+        self._tune_result = {"ok": ok, "text": text}
+        self._tune_done.set()
 
     def _autostart(self) -> bool:
         """UVK1_AUTOSTART: открыть на рации меню приложений и запустить Radio Bridge
@@ -149,6 +298,8 @@ class RadioLink:
             why = str(e)
         if why is None:
             log.info("uvk1: Radio Bridge запущен на рации с компьютера")
+            self._app_started = time.monotonic()
+            self._launched = True
             return True
         log.warning("uvk1: не удалось запустить приложение на рации: %s — запустите его в меню "
                     "приложений (F, 7)", why)
@@ -179,6 +330,8 @@ class RadioLink:
         while self.info is None:       # рукопожатие: HELLO, пока не придёт INFO
             if self._stop.is_set():
                 return
+            if self._tune_to is not None:          # частоту меняют и без запущенного приложения
+                raise _Retune
             now = time.monotonic()
             if now >= deadline:
                 raise NoApp(f"{self._port}: рация не отвечает — на ней запущено "
@@ -200,10 +353,24 @@ class RadioLink:
         v = self.info.version
         stack = f" (стек: не меньше {self.info.stack_free} Б свободно)" if self.info.stack_free else ""
         self._on_link(True, f"Radio Bridge {v >> 4}.{v & 15} на {self._port}{stack}")
+        # Приложение поднимает флаг по любому сбросу от таймера — в том числе за обычным
+        # выходом. Но зависание прошивка снимает сама, возвращая в приложение: запускать
+        # кнопками приходится только после выхода.
+        self.recovered = self.info.recovered and not self._launched
+        self._launched = False
         if self.info.recovered:
-            log.warning("uvk1: рация перезагрузилась: прошлое зависание снял сторожевой таймер")
+            if self.recovered:
+                log.warning("uvk1: рация перезагрузилась: прошлое зависание снял сторожевой таймер")
+            else:
+                log.info("uvk1: рация перезагружена после выхода из приложения (сторожевой таймер)")
         last_alive, audio_mark = 0.0, self._audio_seen
         while not self._stop.is_set():
+            if self._tune_to is not None:          # хост меняет частоту: выйти из приложения
+                self._send(command(EXIT))
+                self._flush(ser)
+                raise _Retune
+            if self._tune_freq is not None and self.state is not None:
+                self._report_tune()                # приложение запущено после набора — сверить VFO
             self._flush(ser)
             now = time.monotonic()
             if now - last_alive >= ALIVE_S:
@@ -390,6 +557,13 @@ class Uvk1Backend:
         if self.recorder is not None:
             self.recorder.feed(out, want)
 
+    async def tune(self, mhz_value: float) -> dict:
+        """Сменить частоту VFO с компьютера (PROTOCOL.md §5): около 15 с, рация перезагружается.
+        Результат для клиента: {"ok": bool, "text": str}."""
+        if self.engine.tx_state in TX_ACTIVE:
+            return {"ok": False, "text": "нельзя менять частоту во время передачи"}
+        return await asyncio.to_thread(self.link.tune_sync, int(round(mhz_value * 1e6)))
+
     # ---- из потока порта ---------------------------------------------------
     def _on_audio(self, samples: np.ndarray) -> None:
         self._jitter.put((samples - 2048.0) * (1.0 / 2048.0))
@@ -401,7 +575,7 @@ class Uvk1Backend:
             "local_ptt": st.local_ptt, "squelch": st.squelch, "rssi_dbm": st.rssi_dbm,
             "rx_mhz": st.rx_freq / 1e5, "tx_mhz": st.tx_freq / 1e5, "tx_s": st.tx_s,
             "reason": REASONS.get(st.reason, st.reason), "lost": st.lost + st.timeouts,
-            "recovered": bool(self.link.info and self.link.info.recovered),
+            "recovered": self.link.recovered,
             "stack_free": int(self.link.info.stack_free) if self.link.info else 0,
         })
         if st.reason == WHY_TOT and self.engine.tx_state in TX_ACTIVE:

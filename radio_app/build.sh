@@ -7,13 +7,13 @@
 # По образцу build.sh приложений прошивки F4HWN (Apache-2.0).
 #
 # Переменные сборки: RB_NO_WATCHDOG=1 — без сторожевого таймера; RB_WDT_TEST=1 —
-# проверочная сборка (таймер пускается на 5-й секунде и не кормится с 20-й, версия 1.2t).
+# проверочная сборка (таймер пускается на 5-й секунде и не кормится с 20-й, версия 1.3t).
 set -euo pipefail
 
 APP="$(basename "$PWD")"            # в дереве прошивки каталог называется radiobridge
 APP_NAME="Radio Bridge"             # имя в заголовке .app (до 16 символов)
-APP_VER="1.2"
-[ -n "${RB_WDT_TEST:-}" ] && APP_VER="1.2t"
+APP_VER="1.3"
+[ -n "${RB_WDT_TEST:-}" ] && APP_VER="1.3t"
 APP_API_MIN=3                       # serial_*, af_capture_*, cycles_48mhz, tx_prepare, blit_page
 APP_VMA=${APP_VMA:-0x20000280}      # оверлей в RAM (Core/py32f071xb.ld)
 OUT="${APP_NAME// /}"               # RadioBridge.app

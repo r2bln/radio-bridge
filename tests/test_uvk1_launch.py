@@ -62,9 +62,10 @@ class FakeRadio(FakeSerial):
         self.menu = False
         self.screen = blank()
         self._shown = None
+        self.typed = []                # цифры, набранные кнопками на главном экране
 
     def write(self, data):
-        i = 0
+        i, rest = 0, bytearray()
         while i < len(data):
             if data[i:i + 4] == L.KEEPALIVE:
                 self.viewer = True
@@ -73,8 +74,16 @@ class FakeRadio(FakeSerial):
                 self._key(data[i + 3])
                 i += 4
             else:
-                super().write(data[i:i + 1])        # приложение ещё работает: команда хоста
+                rest.append(data[i])              # приложение ещё работает: команда хоста
                 i += 1
+        with self._lock:
+            self._from_host += rest
+        self._serve()
+
+    def open(self):
+        super().open()
+        self._shown = None                 # новое подключение зрителя — экран уйдёт кадром
+        return self
 
     def _key(self, code):
         self.keys.append(code)
@@ -85,8 +94,12 @@ class FakeRadio(FakeSerial):
         elif self.menu and 0 <= code <= 9:
             if code <= len(self.apps):
                 self.selected = code - 1
+        elif not self.menu and 0 <= code <= 9:
+            self.typed.append(code)                 # главный экран: частота набирается цифрами
         elif code == MENU and self.menu:
             if self.apps[self.selected] == "Radio Bridge":
+                if self.typed:                      # набранное — в VFO, как прошивка: знаки — килогерцы
+                    self.freq_hz = int("".join(map(str, self.typed))) * 1000
                 self.running, self.menu = True, False
         elif code == EXIT:
             self.menu = self.f = False
@@ -107,7 +120,7 @@ class FakeRadio(FakeSerial):
 @pytest.fixture(autouse=True)
 def fast_viewer(monkeypatch):
     """В тестах экран рисуется мгновенно."""
-    for name in ("T_OPEN", "T_F", "T_MENU", "T_SELECT", "T_EXIT", "T_RUN"):
+    for name in ("T_OPEN", "T_F", "T_MENU", "T_SELECT", "T_EXIT", "T_RUN", "T_KEY", "T_SETTLE"):
         monkeypatch.setattr(L, name, 0.15)
 
 
@@ -217,3 +230,28 @@ def test_launch_does_nothing_while_app_runs():
     fake = FakeRadio()                                      # running = True: резидент молчит
     assert L.launch("/dev/fake", opener=lambda port: fake.open()) is not None
     assert fake.keys == [] and fake.closed
+
+
+# ---- частота с главного экрана ---------------------------------------------
+
+def test_enter_frequency_types_digits_on_the_main_screen():
+    fake = FakeRadio()
+    fake.running = False                             # резидент на главном экране
+    assert L.enter_frequency("/dev/fake", 433075000, opener=lambda port: fake.open()) is None
+    assert fake.keys == [EXIT, 4, 3, 3, 0, 7, 5]     # короткий EXIT на главный экран, потом цифры
+    assert fake.closed
+
+
+def test_enter_frequency_refuses_what_the_keypad_cannot_type():
+    fake = FakeRadio()
+    for hz in (433075050, 1_500_000_000):             # не кратно 100 Гц; больше шести знаков
+        why = L.enter_frequency("/dev/fake", hz, opener=lambda port: fake.open())
+        assert why and "не набирается" in why
+    assert fake.keys == []
+
+
+def test_enter_frequency_needs_the_resident_screen():
+    fake = FakeRadio()
+    fake.running = True                              # приложение ещё работает — резидент молчит
+    why = L.enter_frequency("/dev/fake", 433075000, opener=lambda port: fake.open())
+    assert why and "не показывает экран" in why and fake.keys == []

@@ -27,6 +27,7 @@ class Hub:
 
     def __init__(self, engine: Engine):
         self.engine = engine
+        self.backend = None             # звуковой бэкенд: у uvk1 есть смена частоты (tune)
         self.ws: web.WebSocketResponse | None = None
         self._wake = asyncio.Event()
         self._loop = asyncio.get_running_loop()
@@ -77,6 +78,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                        for m in sstv.MODES.values()],
     }))
     await ws.send_str(json.dumps({"type": "state", **engine.snapshot()}))
+    tuning: asyncio.Task | None = None
     try:
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -93,6 +95,12 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                         engine.ptt_down()
                     elif data.get("state") == "up":
                         engine.ptt_up()
+                elif kind == "freq":
+                    if tuning is not None and not tuning.done():
+                        await ws.send_str(json.dumps({"type": "tuned", "ok": False,
+                                                      "text": "частота уже меняется"}))
+                    else:
+                        tuning = asyncio.create_task(tune_frequency(ws, hub.backend, data))
                 elif kind == "sstv":
                     err = await start_sstv(engine, cfg, data)
                     if err:
@@ -102,11 +110,35 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
             elif msg.type == WSMsgType.ERROR:
                 log.warning("ws ошибка: %s", ws.exception())
     finally:
+        if tuning is not None:
+            tuning.cancel()
         engine.client_gone()
         if hub.ws is ws:
             hub.ws = None
         log.info("клиент отключился: %s", peer)
     return ws
+
+
+async def tune_frequency(ws: web.WebSocketResponse, backend, data: dict) -> None:
+    """Смена частоты VFO на рации — дело долгое (рация перезагружается), поэтому не в цикле
+    приёма сообщений: WebSocket, который не читают, закрывается по тайм-ауту heartbeat."""
+    tune = getattr(backend, "tune", None)
+    try:
+        mhz_value = float(str(data.get("mhz", "")).strip().replace(",", "."))
+    except ValueError:
+        mhz_value = 0.0
+    if tune is None:
+        res = {"ok": False, "text": "частоту можно менять только на Quansheng с приложением Radio Bridge"}
+    elif not 0.1 <= mhz_value <= 1000.0:
+        res = {"ok": False, "text": "частота — число в мегагерцах, например 433.500"}
+    else:
+        log.info("частота: просят %.6f МГц", mhz_value)
+        res = await tune(mhz_value)
+        log.info("частота: %s", res["text"])
+    try:
+        await ws.send_str(json.dumps({"type": "tuned", "mhz": mhz_value, **res}))
+    except (ConnectionResetError, RuntimeError) as e:      # клиент ушёл, не дождавшись
+        log.info("ответ о частоте не отправлен: %s", e)
 
 
 async def start_sstv(engine: Engine, cfg: Config, data: dict) -> str | None:
@@ -148,9 +180,11 @@ def build_app(cfg: Config) -> web.Application:
         hub = Hub(app[ENGINE])
         app[HUB] = hub
         backend = make_backend(cfg, app[ENGINE], hub.notify)
+        hub.backend = backend
         pump = asyncio.create_task(hub.pump())
         await backend.start()
         yield
+        hub.backend = None
         await backend.stop()
         pump.cancel()
         if hub.ws is not None:

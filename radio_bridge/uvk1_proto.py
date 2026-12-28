@@ -16,8 +16,8 @@ SYNC = b"\xab\xcd"
 AUDIO_SYNC = b"\xa5\x5a"
 MAX_PAYLOAD = 64
 
-# хост → рация
-HELLO, PTT, ALIVE, STREAM, SET = 0x01, 0x10, 0x11, 0x12, 0x13
+# хост → рация; EXIT — с версии приложения 1.3
+HELLO, PTT, ALIVE, STREAM, SET, EXIT = 0x01, 0x10, 0x11, 0x12, 0x13, 0x14
 # рация → хост
 INFO, STATE = 0x81, 0x82
 
