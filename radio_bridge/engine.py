@@ -5,8 +5,9 @@
 без часов. Сетевые события (PTT, голос клиента) приходят из другого потока, так что
 все публичные методы под одной блокировкой.
 
-Инвариант: выход формируется только из тона VOX и голоса клиента. Вход (приём) в
-выход не попадает никогда — он уходит только в события `rx`.
+Инвариант: выход формируется только из тона VOX (в режиме PTT — паузы на разгон
+передатчика) и голоса клиента. Вход (приём) в выход не попадает никогда — он уходит
+только в события `rx`.
 """
 import math
 import threading
@@ -70,8 +71,28 @@ class Engine:
         self._quiet = 0
         self._preroll: deque[np.ndarray] = deque(maxlen=_frames(cfg.rx_preroll_ms))
         self._rx_level = -120.0
+        self._ext_squelch: bool | None = None   # кто-то внешний (рация) открыл/закрыл приём
+        self._radio: dict | None = None         # статус рации для событий level
 
     # ---- события из сети -------------------------------------------------
+
+    def set_squelch(self, open: bool | None) -> None:
+        """Шумоподавитель рации (действует при SQUELCH=radio): True/False — по нему,
+        None — по уровню (rx_gate_db)."""
+        with self._lock:
+            self._ext_squelch = open if self.cfg.squelch == "radio" else None
+
+    def set_radio(self, status: dict | None) -> None:
+        """Статус рации (armed, rssi_dbm, ...): уходит клиенту в событиях level."""
+        with self._lock:
+            self._radio = status
+
+    def radio_tot(self) -> None:
+        """Рация ушла в TOT: передача прекращается до отпускания PTT клиентом."""
+        with self._lock:
+            if self.tx_state in (WAKE, VOICE):
+                self._lockout()
+                self._emit("tot_expired", {"tot_s": self.cfg.tx_tot_s, "source": "radio"})
 
     def ptt_down(self) -> None:
         with self._lock:
@@ -152,7 +173,10 @@ class Engine:
             self._rx_step(np.asarray(rx, dtype=np.float32))
             if self._frame_no % LEVEL_EVERY == 0:
                 tx_db = self._tx_level if self.tx_state in TX_ACTIVE else -120.0
-                self._emit("level", {"rx_dbfs": round(self._rx_level, 1), "tx_dbfs": round(tx_db, 1)})
+                level = {"rx_dbfs": round(self._rx_level, 1), "tx_dbfs": round(tx_db, 1)}
+                if self._radio is not None:
+                    level["radio"] = self._radio
+                self._emit("level", level)
             elapsed = self._frame_no - self._tx_start
             if self.tx_state != IDLE and elapsed > 0 and elapsed % STATE_TICK == 0:
                 self._emit_state()
@@ -177,7 +201,9 @@ class Engine:
             return SILENCE
         if st == WAKE:
             if elapsed < self._wake_frames:
-                return self._tone[elapsed]
+                # VOX-интерфейсу — тон, чтобы открыть PTT; аппаратному PTT — тишина:
+                # передатчик разгоняется, голос клиента ждёт в очереди
+                return self._tone[elapsed] if self.cfg.tx_mode == "vox" else SILENCE
             self._set_tx(VOICE)
         return self._voice.popleft() if self._voice else SILENCE
 
@@ -216,7 +242,8 @@ class Engine:
                 self._emit_state()
             return
         frame = np.tanh(rx * self._rx_gain).astype(np.float32)  # мягкий ограничитель пиков
-        loud = self._rx_level > self.cfg.rx_gate_db
+        loud = (self._ext_squelch if self._ext_squelch is not None
+                else self._rx_level > self.cfg.rx_gate_db)
         if not self.rx_open:
             if loud:
                 self.rx_open = True

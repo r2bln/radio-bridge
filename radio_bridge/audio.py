@@ -6,6 +6,9 @@ AUDIO_DEVICE:
   sd:<имя>         — реальное устройство через sounddevice/PortAudio; <имя> — подстрока
                      имени устройства (`python -m sounddevice` покажет список) или
                      `sd:<вход>,<выход>`. Для ALSA-устройств без 8 кГц — PA_ALSA_PLUGHW=1.
+  uvk1[:порт[,выход]] — Quansheng UV-K1/K5 с приложением Radio Bridge: приём, PTT и
+                     статус по USB, голос в эфир — через устройство <выход>
+                     (см. uvk1.py).
 
 TX_DRY_RUN=1 на реальном устройстве: выход — цифровая тишина, передача пишется в WAV.
 """
@@ -19,6 +22,7 @@ from typing import Callable
 import numpy as np
 
 from . import FRAME, FRAME_MS, RATE
+from .config import Config
 from .engine import IDLE, Engine
 
 log = logging.getLogger(__name__)
@@ -142,9 +146,14 @@ class SoundDeviceBackend:
             self.recorder.close()
 
 
-def make_backend(spec: str, engine: Engine, notify: Callable[[], None], data_dir: Path, dry_run: bool):
+def make_backend(cfg: Config, engine: Engine, notify: Callable[[], None]):
+    spec = cfg.audio_device
+    if spec == "uvk1" or spec.startswith("uvk1:"):
+        from .uvk1 import Uvk1Backend, parse_spec   # pyserial нужен только этому бэкенду
+        port, tx = parse_spec(spec, cfg)
+        return Uvk1Backend(engine, notify, cfg, port, tx, cfg.tx_dry_run, cfg.data_dir)
     if spec == "fake" or spec.startswith("fake:"):
-        return FakeBackend(engine, notify, data_dir, spec[5:] or None)
+        return FakeBackend(engine, notify, cfg.data_dir, spec[5:] or None)
     if spec.startswith("sd:"):
-        return SoundDeviceBackend(engine, notify, spec[3:], data_dir, dry_run)
-    raise ValueError(f"AUDIO_DEVICE={spec!r}: ожидается fake, fake:<wav> или sd:<устройство>")
+        return SoundDeviceBackend(engine, notify, spec[3:], cfg.data_dir, cfg.tx_dry_run)
+    raise ValueError(f"AUDIO_DEVICE={spec!r}: ожидается fake, fake:<wav>, sd:<устройство> или uvk1")

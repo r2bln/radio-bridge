@@ -72,6 +72,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     await ws.send_str(json.dumps({
         "type": "hello", "version": PROTOCOL_VERSION, "server": __version__,
         "tot_s": cfg.tx_tot_s, "rate": RATE, "frame_ms": FRAME_MS,
+        "tx_mode": cfg.tx_mode, "radio": spec_is_radio(cfg),
         "sstv_modes": [{"name": m.name, "title": m.title, "width": m.width, "height": m.height}
                        for m in sstv.MODES.values()],
     }))
@@ -130,6 +131,11 @@ async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(STATIC / "index.html")
 
 
+def spec_is_radio(cfg: Config) -> bool:
+    """Станция на приложении Radio Bridge: клиент покажет её статус (арминг, уровень)."""
+    return cfg.audio_device == "uvk1" or cfg.audio_device.startswith("uvk1:")
+
+
 def build_app(cfg: Config) -> web.Application:
     app = web.Application()
     app[CONFIG] = cfg
@@ -141,7 +147,7 @@ def build_app(cfg: Config) -> web.Application:
     async def lifecycle(app: web.Application):
         hub = Hub(app[ENGINE])
         app[HUB] = hub
-        backend = make_backend(cfg.audio_device, app[ENGINE], hub.notify, cfg.data_dir, cfg.tx_dry_run)
+        backend = make_backend(cfg, app[ENGINE], hub.notify)
         pump = asyncio.create_task(hub.pump())
         await backend.start()
         yield

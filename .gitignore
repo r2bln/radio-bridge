@@ -7,3 +7,5 @@ __pycache__/
 *.pem
 data/
 *.egg-info/
+.build/
+*.log

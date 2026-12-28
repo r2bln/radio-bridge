@@ -1,11 +1,12 @@
-# http://radio-bridge.example/ → https:// (микрофон в браузере только в secure context)
+# http://<хост>/ → https:// (микрофон в браузере только в secure context)
+# Ставится вместе с radio-bridge.service; адрес — tailscale-адрес хоста.
 [Unit]
 Description=radio-bridge: редирект http → https
 After=tailscaled.service
 Wants=tailscaled.service
 
 [Service]
-ExecStart=/root/radio-bridge/.venv/bin/python /root/radio-bridge/dev/http_redirect.py 192.0.2.52 80
+ExecStart=/opt/radio-bridge/.venv/bin/python /opt/radio-bridge/dev/http_redirect.py 192.0.2.10 80
 Restart=always
 RestartSec=5
 

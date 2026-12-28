@@ -19,7 +19,12 @@ const st = {
   ctx: null, ws: null, mic: null, micSrc: null, capture: null, playback: null,
   tot: 180, tx: "idle", txStart: 0, rxOpen: false, pressed: false, connected: false, manualClose: false,
   modes: {}, img: null, sstvTotal: 0,
+  txMode: "vox", radio: null, hasRadio: false,   // hasRadio: станция на приложении Radio Bridge (бэкенд uvk1)
 };
+
+// Почему рация отказала в передаче (приложение Radio Bridge, radio_app/PROTOCOL.md)
+const REFUSE = { not_armed: "рация не армирована", tx_disabled: "передача запрещена на рации (TX lock, батарея)",
+                 watchdog: "хост пропал", tot: "TOT рации" };
 
 const store = {
   get(k, d) { try { return localStorage.getItem("rb." + k) ?? d; } catch { return d; } },
@@ -166,7 +171,11 @@ function connect() {
           ws.close();
         }
         st.tot = m.tot_s;
+        st.txMode = m.tx_mode === "ptt" ? "ptt" : "vox";
+        st.hasRadio = !!m.radio;
+        $("radioline").hidden = !st.hasRadio;
         fillModes(m.sstv_modes || []);
+        render();
         break;
       case "state":
         if (m.tx !== "idle" && st.tx === "idle") st.txStart = performance.now() - m.tx_elapsed_s * 1000;
@@ -180,6 +189,7 @@ function connect() {
         break;
       case "level":
         meter("rxbar", "rxval", m.rx_dbfs);
+        if (m.radio && st.radio !== m.radio) { st.radio = m.radio; renderRadio(); }
         break;
       case "tot_expired":
         msg("Сработал TOT (" + fmt(m.tot_s) + ") — передача остановлена");
@@ -194,6 +204,7 @@ function connect() {
     st.connected = false;
     st.tx = "idle";
     st.pressed = false;
+    st.radio = null;
     if (st.manualClose) setConn("отключено");
     else if (e.code === 4001) { setConn("станция занята", "err"); msg("Подключён другой клиент"); }
     else setConn("связь потеряна", "err");
@@ -305,8 +316,8 @@ function render() {
   const b = $("ptt");
   b.disabled = !st.connected || st.tx === "sstv";
   b.className = st.tx === "idle" ? "" : st.tx;
-  b.textContent = { idle: st.pressed ? "…" : "PTT", wake: "VOX…", voice: "ПЕРЕДАЧА", locked: "СТОП",
-                    sstv: "SSTV" }[st.tx];
+  b.textContent = { idle: st.pressed ? "…" : "PTT", wake: st.txMode === "ptt" ? "ПЕРЕДАЧА" : "VOX…",
+                    voice: "ПЕРЕДАЧА", locked: "СТОП", sstv: "SSTV" }[st.tx];
   const badge = $("rxbadge");
   badge.className = "badge" + (st.rxOpen ? " rx" : "");
   badge.textContent = st.rxOpen ? "приём: сигнал" : "приём: тишина";
@@ -315,6 +326,26 @@ function render() {
   $("sstvsend").textContent = sending ? "Идёт передача…" : "Отправить в эфир";
   $("sstvstop").hidden = !sending;
   $("sstvprog").hidden = !sending;
+  renderRadio();
+}
+
+// Строка статуса рации: связь, частота, уровень, арминг — только для бэкенда uvk1
+function renderRadio() {
+  if (!st.hasRadio) return;
+  const el = $("radioline"), r = st.radio;
+  if (!st.connected || !r || !r.connected) {
+    el.textContent = "рация не на связи — запустите на ней приложение Radio Bridge и проверьте кабель";
+    el.classList.add("warn");
+    return;
+  }
+  const parts = [r.rx_mhz.toFixed(3) + " МГц", r.rssi_dbm <= -120 ? "уровень —" : r.rssi_dbm + " дБм"];
+  if (!r.armed) { parts.push("НЕ АРМИРОВАНА — на рации удерживайте F 3 с"); el.classList.add("warn"); }
+  else el.classList.remove("warn");
+  if (r.locked) parts.push("блокировка после обрыва — отпустите PTT");
+  else if (st.tx === "idle" && r.reason && r.reason !== "ok") parts.push("отказ: " + (REFUSE[r.reason] || r.reason));
+  if (r.recovered) parts.push("перезапущена после зависания (сторожевой таймер)");
+  if (r.stack_free) parts.push("стек ≥ " + r.stack_free + " Б");
+  el.textContent = "рация: " + parts.join(" · ");
 }
 
 function tick() {

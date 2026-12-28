@@ -52,6 +52,7 @@
   select, input[type=range] { flex: 1; min-width: 0; font: inherit; }
   select { padding: 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
   .hint { color: var(--muted); font-size: 12px; }
+  .hint.warn { color: var(--warn); }
   #ptt.sstv { background: var(--warn); color: #fff; border-color: var(--warn); }
   .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 8px; text-align: center; }
   .drop.over { border-color: var(--rx); }
@@ -84,6 +85,7 @@
     <div class="row"><span class="label">Микрофон</span><div class="meter"><div id="txbar"></div></div><span class="val" id="txval">—</span></div>
     <div id="msg"></div>
     <div id="micwarn" class="warn"></div>
+    <div id="radioline" class="hint" hidden></div>
   </div>
 
   <div class="card" id="sstvcard" style="display:flex;flex-direction:column;gap:10px">

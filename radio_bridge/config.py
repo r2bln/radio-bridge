@@ -27,6 +27,7 @@ class Config:
     rx_gain_db: float = 0.0
 
     tx_gain_db: float = 0.0
+    tx_mode: str = "vox"           # vox (тон открывает PTT) | ptt (PTT по команде, вместо тона — пауза)
     vox_tone_hz: float = 1000.0
     vox_tone_ms: int = 500
     vox_tone_dbfs: float = -12.0
@@ -36,6 +37,15 @@ class Config:
     tx_max_buffer_ms: int = 1000
     tx_dry_run: bool = False
     sstv_dbfs: float = -12.0
+
+    squelch: str = "level"         # level (по уровню rx_gate_db) | radio (шумоподавитель рации)
+    uvk1_port: str = "/dev/ttyACM0"         # рация с приложением Radio Bridge (AUDIO_DEVICE=uvk1)
+    uvk1_tx_device: str = ""                # вывод звука в эфир; пусто — устройство по умолчанию
+    uvk1_tx_rate: int = 0                   # Гц; 0 — как у устройства
+    uvk1_tx_channels: int = 0               # 0 — как у устройства (моно пишется во все каналы)
+    uvk1_spk: bool = False                  # динамик рации открывается вместе с приёмом
+    uvk1_no_local_ptt: bool = False         # не слушать аппаратный PTT на рации
+    uvk1_autostart: bool = True             # запускать приложение на рации кнопками, если оно не запущено
 
     @classmethod
     def from_env(cls) -> "Config":
