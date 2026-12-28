@@ -486,9 +486,11 @@ class SoundCardSink:
         channels = self._channels or min(2, info["max_output_channels"])
         self.pipe = TxPipe(rate)
         self.pipe.prefill()
+        # Буфер потока — чистое запаздывание голоса: от дрожания защищает TxPipe, а не
+        # PortAudio, поэтому просим самую короткую задержку.
         self.stream = sd.OutputStream(
             samplerate=rate, blocksize=0, channels=channels, dtype="float32",
-            device=dev, callback=self._callback, latency="high",
+            device=dev, callback=self._callback, latency="low",
         )
         self.stream.start()
         log.info("uvk1: вывод в эфир — «%s» @ %d Гц, %d кн.", info["name"], rate, channels)
