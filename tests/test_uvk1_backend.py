@@ -349,7 +349,7 @@ def test_link_reports_a_run_after_watchdog_reset(caplog):
             assert link.info.recovered and link.info.ring == 512
         finally:
             link.stop()
-    noted = [r for r in caplog.records if "сторожевой таймер" in r.message]
+    noted = [r for r in caplog.records if "сброса от сторожевого таймера" in r.message]
     assert noted and all(r.levelno == logging.INFO for r in noted)
 
 
